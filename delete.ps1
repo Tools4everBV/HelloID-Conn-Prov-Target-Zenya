@@ -1,45 +1,119 @@
 #####################################################
 # HelloID-Conn-Prov-Target-Zenya-Delete
 #
-# Version: 1.1.3
+# Version: 2.0.0
 #####################################################
-# Initialize default values
-$c = $configuration | ConvertFrom-Json
-$p = $person | ConvertFrom-Json
-$aRef = $AccountReference | ConvertFrom-Json
-$m = $manager | ConvertFrom-Json
-$mRef = $managerAccountReference | ConvertFrom-Json
-$success = $true # Set to true at start, because only when an error occurs it is set to false
-$auditLogs = [System.Collections.Generic.List[PSCustomObject]]::new()
+
+# Set to false at start, at the end, only when no error occurs it is set to true
+$outputContext.Success = $false
+
+# AccountReference must have a value for dryRun
+$outputContext.AccountReference = "DryRun"
+
+# Set TLS to accept TLS, TLS 1.1 and TLS 1.2
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls -bor [Net.SecurityProtocolType]::Tls11 -bor [Net.SecurityProtocolType]::Tls12
 
 # Set debug logging
-switch ($($c.isDebug)) {
-    $true { $VerbosePreference = 'Continue' }
-    $false { $VerbosePreference = 'SilentlyContinue' }
+switch ($actionContext.Configuration.isDebug) {
+    $true { $VerbosePreference = "Continue" }
+    $false { $VerbosePreference = "SilentlyContinue" }
 }
 $InformationPreference = "Continue"
 $WarningPreference = "Continue"
 
-# Enable TLS1.2
-[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
-
 # Used to connect to Zenya Scim endpoints
-$baseUrl = $c.serviceAddress
-$clientId = $c.clientId
-$clientSecret = $c.clientSecret
-$setDepartment = $c.setDepartment
-$setManager = $c.setManager
-
-# Account mapping
-
-# Troubleshooting
-# $aRef = @{
-#    userName = "TestHelloID@enyoi.onmicrosoft.com"
-#    id       = "64e1c737-0274-4ba6-ae12-201edbe77d99"
-# }
-# $dryRun = $false
+$baseUrl = $actionContext.Configuration.serviceAddress
+$clientId = $actionContext.Configuration.clientId
+$clientSecret = $actionContext.Configuration.clientSecret
 
 #region functions
+function Resolve-ZenyaErrorMessage {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory,
+            ValueFromPipeline
+        )]
+        [object]$ErrorObject
+    )
+    process {
+        $errorMessage = ""
+
+        try {
+            $errorObjectConverted = $ErrorObject | ConvertFrom-Json -ErrorAction Stop
+
+            if ($null -ne $errorObjectConverted.detail) {
+                $errorObjectDetail = [regex]::Matches($errorObjectConverted.detail, '{(.*)}').Value
+                if ($null -ne $errorObjectDetail) {
+                    try {
+                        $errorDetailConverted = $errorObjectDetail | ConvertFrom-Json -ErrorAction Stop
+                        if ($null -ne $errorDetailConverted) {
+                            if ($null -ne $errorDetailConverted.Error.Message) {
+                                $errorMessage = $errorMessage + $errorDetailConverted.Error.Message
+                            }
+                            if ($null -ne $errorDetailConverted.title) {
+                                $errorMessage = $errorMessage + $errorDetailConverted.title
+                            }
+
+                        }
+                    }
+                    catch {
+                        $errorMessage = $errorObjectDetail
+                    }
+                }
+                else {
+                    $errorMessage = $errorObjectConverted.detail
+                }
+
+                if ($null -ne $errorObjectConverted.status) {
+                    $errorMessage = $errorMessage + " (" + $errorObjectConverted.status + ")"
+                }
+            }
+            else {
+                $errorMessage = $ErrorObject
+            }
+        }
+        catch {
+            $errorMessage = $ErrorObject
+        }
+
+        Write-Output $errorMessage
+    }
+}
+
+function Get-ErrorMessage {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory,
+            ValueFromPipeline
+        )]
+        [object]$ErrorObject
+    )
+    process {
+        $errorMessage = [PSCustomObject]@{
+            VerboseErrorMessage = $null
+            AuditErrorMessage   = $null
+        }
+
+        try {
+            $errorMessage.VerboseErrorMessage = $ErrorObject.ErrorDetails.Message
+            $errorMessage.AuditErrorMessage = (Resolve-ZenyaErrorMessage $ErrorObject.ErrorDetails.Message) + ". Response Status: $($ErrorObject.Exception.Response.StatusCode)."
+        }
+        catch {
+            Write-Verbose "Error resolving Zenya error message, using default Powershell error message"
+        }
+
+        # If error message empty, fall back on $ex.Exception.Message
+        if ([String]::IsNullOrEmpty($errorMessage.VerboseErrorMessage)) {
+            $errorMessage.VerboseErrorMessage = $ErrorObject.Exception.Message
+        }
+        if ([String]::IsNullOrEmpty($errorMessage.AuditErrorMessage)) {
+            $errorMessage.AuditErrorMessage = $ErrorObject.Exception.Message
+        }
+
+        Write-Output $errorMessage
+    }
+}
+
 function New-AuthorizationHeaders {
     [CmdletBinding()]
     [OutputType([System.Collections.Generic.Dictionary[[String], [String]]])]
@@ -72,212 +146,144 @@ function New-AuthorizationHeaders {
         Write-Output $headers
     }
     catch {
-        $PSCmdlet.ThrowTerminatingError($_)
-    }
-}
-
-function Resolve-HTTPError {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory,
-            ValueFromPipeline
-        )]
-        [object]$ErrorObject
-    )
-    process {
-        $httpErrorObj = [PSCustomObject]@{
-            FullyQualifiedErrorId = $ErrorObject.FullyQualifiedErrorId
-            MyCommand             = $ErrorObject.InvocationInfo.MyCommand
-            RequestUri            = $ErrorObject.TargetObject.RequestUri
-            ScriptStackTrace      = $ErrorObject.ScriptStackTrace
-            ErrorMessage          = ''
-        }
-        if ($ErrorObject.Exception.GetType().FullName -eq 'Microsoft.PowerShell.Commands.HttpResponseException') {
-            $httpErrorObj.ErrorMessage = $ErrorObject.ErrorDetails.Message
-        }
-        elseif ($ErrorObject.Exception.GetType().FullName -eq 'System.Net.WebException') {
-            $httpErrorObj.ErrorMessage = [System.IO.StreamReader]::new($ErrorObject.Exception.Response.GetResponseStream()).ReadToEnd()
-        }
-        Write-Output $httpErrorObj
-    }
-}
-
-function Resolve-ZenyaErrorMessage {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory,
-            ValueFromPipeline
-        )]
-        [object]$ErrorObject
-    )
-    process {
-        try {
-            $errorObjectConverted = $ErrorObject | ConvertFrom-Json -ErrorAction Stop
-
-            if ($null -ne $errorObjectConverted.detail) {
-                $errorObjectDetail = [regex]::Matches($errorObjectConverted.detail, '{(.*)}').Value
-                if ($null -ne $errorObjectDetail) {
-                    try {
-                        $errorDetailConverted = $errorObjectDetail | ConvertFrom-Json -ErrorAction Stop
-
-                        if ($null -ne $errorDetailConverted) {
-                            if ($null -ne $errorDetailConverted.Error.Message) {
-                                $errorMessage = $errorDetailConverted.Error.Message
-                            }
-                        }
-                    }
-                    catch {
-                        $errorMessage = $errorObjectDetail
-                    }
-                }
-                else {
-                    $errorMessage = $errorObjectConverted.detail
-                }
-            }
-            else {
-                $errorMessage = $ErrorObject
-            }
-        }
-        catch {
-            $errorMessage = $ErrorObject
-        }
-
-        Write-Output $errorMessage
+        throw $_
     }
 }
 #endregion functions
 
-# Get current Zenya account
+#region Account mapping
+$account = [PSCustomObject]$actionContext.Data
+
+# If option to set department isn't toggled, remove from account object
+if ($false -eq $actionContext.Configuration.setDepartment) {
+    $account.PSObject.Properties.Remove("Department")
+}
+
+# If option to set manager isn't toggled, remove from account object
+if ($false -eq $actionContext.Configuration.setManager) {
+    $account.PSObject.Properties.Remove("Manager")
+}
+#endregion Account mapping
+
 try {
-    if ($null -eq $aRef.id) {
-        throw "No Account Reference found in HelloID"
-    }
-
-    $headers = New-AuthorizationHeaders -ClientId $clientId -ClientSecret $clientSecret
-
-    Write-Verbose "Querying Zenya account with id $($aRef.id)"
-    $splatWebRequest = @{
-        Uri     = "$baseUrl/scim/users/$($aRef.id)"
-        Headers = $headers
-        Method  = 'GET'
-    }
-    $currentAccount = $null
-    $currentAccount = Invoke-RestMethod @splatWebRequest -Verbose:$false
-
-    if ($null -eq $currentAccount.id) {
-        throw "No User found in Zenya with id $($aRef.id)"
-    }
-}
-catch {
-    $ex = $PSItem
-    if ( $($ex.Exception.GetType().FullName -eq 'Microsoft.PowerShell.Commands.HttpResponseException') -or $($ex.Exception.GetType().FullName -eq 'System.Net.WebException')) {
-        $errorObject = Resolve-HTTPError -Error $ex
-
-        $verboseErrorMessage = $errorObject.ErrorMessage
-
-        $auditErrorMessage = Resolve-ZenyaErrorMessage -ErrorObject $errorObject.ErrorMessage
-    }
-
-    # If error message empty, fall back on $ex.Exception.Message
-    if ([String]::IsNullOrEmpty($verboseErrorMessage)) {
-        $verboseErrorMessage = $ex.Exception.Message
-    }
-    if ([String]::IsNullOrEmpty($auditErrorMessage)) {
-        $auditErrorMessage = $ex.Exception.Message
-    }
-
-    Write-Verbose "Error at Line '$($ex.InvocationInfo.ScriptLineNumber)': $($ex.InvocationInfo.Line). Error: $($verboseErrorMessage)"
-
-    if ($auditErrorMessage -Like "No User found in Zenya with id $($aRef.id)" -or $auditErrorMessage -Like "*(404) Not Found.*" -or $auditErrorMessage -Like "*User not found*") {
-        if (-Not($dryRun -eq $True)) {
-            $auditLogs.Add([PSCustomObject]@{
-                    Action  = "DisableAccount"
-                    Message = "No Zenya account found with id $($aRef.id). Possibly already deleted."
-                    IsError = $false
-                })
-        }
-        else {
-            Write-Warning "DryRun: No Zenya account found with id $($aRef.id). Possibly already deleted."
-        }        
-    }
-    else {
-        $success = $false  
-        $auditLogs.Add([PSCustomObject]@{
-                Action  = "DisableAccount"
-                Message = "Error querying Zenya account with id $($aRef.id). Error Message: $auditErrorMessage"
-                IsError = $True
-            })
-    }
-}
-
-# Delete Zenya account
-if ($null -ne $currentAccount.id) {
+    # Create authorization headers
     try {
-        Write-Verbose "Deleting Zenya account $($currentAccount.userName) ($($currentAccount.id))"
+        $headers = New-AuthorizationHeaders -ClientId $clientId -ClientSecret $clientSecret
+    }
+    catch {
+        $ex = $PSItem
+        $errorMessage = Get-ErrorMessage -ErrorObject $ex
 
-        $bodyDelete = [PSCustomObject]@{
-            id = $currentAccount.id
-        }
-        $body = $bodyDelete | ConvertTo-Json -Depth 10
+        Write-Verbose "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($errorMessage.VerboseErrorMessage)"
 
+        $outputContext.AuditLogs.Add([PSCustomObject]@{
+                # Action  = "" # Optional
+                Message = "Error creating authorization headers. Error Message: $($errorMessage.AuditErrorMessage)"
+                IsError = $true
+            })
+
+        # Throw terminal error
+        throw
+    }
+
+    # Get current account
+    try {
+        Write-Verbose "Querying account with id [$($actionContext.References.Account.Id)]"
         $splatWebRequest = @{
-            Uri     = "$baseUrl/scim/users/$($currentAccount.id)"
-            Headers = $headers
-            Method  = 'DELETE'
-            Body    = ([System.Text.Encoding]::UTF8.GetBytes($body)) 
+            Uri             = "$baseUrl/scim/users/$($actionContext.References.Account.Id)"
+            Headers         = $headers
+            Method          = 'GET'
+            ContentType     = "application/json;charset=utf-8"
+            UseBasicParsing = $true
         }
-        if (-not($dryRun -eq $true)) {
-            $deletedUser = Invoke-RestMethod @splatWebRequest -Verbose:$false
 
-            $auditLogs.Add([PSCustomObject]@{
-                    Action  = "DeleteAccount"
-                    Message = "Successfully deleted Zenya account $($aRef.userName) ($($aRef.id))"
-                    IsError = $false
-                })
+        $currentAccount = Invoke-RestMethod @splatWebRequest -Verbose:$false
+
+        if (($currentAccount | Measure-Object).count -gt 1) {
+            throw "Multiple accounts found with id [$($actionContext.References.Account.Id)]. Please correct this so the accounts are unique."
         }
-        else {
-            Write-Warning "DryRun: Would delete Zenya account $($currentAccount.userName) ($($currentAccount.id))"
+        elseif (($currentAccount | Measure-Object).count -eq 0) {
+            throw "No account found with id [$($actionContext.References.Account.Id)]."
         }
     }
     catch {
         $ex = $PSItem
-        if ( $($ex.Exception.GetType().FullName -eq 'Microsoft.PowerShell.Commands.HttpResponseException') -or $($ex.Exception.GetType().FullName -eq 'System.Net.WebException')) {
-            $errorObject = Resolve-HTTPError -Error $ex
+        $errorMessage = Get-ErrorMessage -ErrorObject $ex
+    
+        Write-Verbose "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($errorMessage.VerboseErrorMessage)"
+        Write-Verbose "URI: $($splatWebRequest.Uri)"
 
-            $verboseErrorMessage = $errorObject.ErrorMessage
+        if ($errorMessage.AuditErrorMessage -Like "*No account found*" -or $errorMessage.AuditErrorMessage -Like "*(404) Not Found.*" -or $errorMessage.AuditErrorMessage -Like "*User not found*") {
+            $outputContext.AuditLogs.Add([PSCustomObject]@{
+                    # Action  = "" # Optional
+                    Message = "Skipped deleting account with id [$($actionContext.References.Account.Id)]. Reason: No longer exists"
+                    IsError = $false
+                })
+        }
+        else {
+            $outputContext.AuditLogs.Add([PSCustomObject]@{
+                    # Action  = "" # Optional
+                    Message = "Error querying account with id [$($actionContext.References.Account.Id)]. Error Message: $($errorMessage.AuditErrorMessage)"
+                    IsError = $true
+                })
 
-            $auditErrorMessage = Resolve-ZenyaErrorMessage -ErrorObject $errorObject.ErrorMessage
+            # Throw terminal error
+            throw
+        }
+    }
+    
+    # Delete account
+    try {
+        $splatWebRequest = @{
+            Uri             = "$baseUrl/scim/users/$($currentAccount.id)"
+            Headers         = $headers
+            Method          = 'DELETE'
+            ContentType     = "application/json;charset=utf-8"
+            UseBasicParsing = $true
         }
 
-        # If error message empty, fall back on $ex.Exception.Message
-        if ([String]::IsNullOrEmpty($verboseErrorMessage)) {
-            $verboseErrorMessage = $ex.Exception.Message
-        }
-        if ([String]::IsNullOrEmpty($auditErrorMessage)) {
-            $auditErrorMessage = $ex.Exception.Message
-        }
+        if (-Not($actionContext.DryRun -eq $true)) {
+            Write-Verbose "Deleting account [$($account.Username)]. AccountReference: $($actionContext.References.Account | ConvertTo-Json -Depth 10)."
 
-        Write-Verbose "Error at Line '$($ex.InvocationInfo.ScriptLineNumber)': $($ex.InvocationInfo.Line). Error: $($verboseErrorMessage)"
-        
-        $success = $false  
-        $auditLogs.Add([PSCustomObject]@{
-                Action  = "DeleteAccount"
-                Message = "Error deleting Zenya account $($currentAccount.userName) ($($currentAccount.id)). Error Message: $auditErrorMessage"
-                IsError = $True
+            $deletedAccount = Invoke-RestMethod @splatWebRequest -Verbose:$false
+
+            $outputContext.AuditLogs.Add([PSCustomObject]@{
+                    # Action  = "" # Optional
+                    Message = "Successfully deleted account [$($account.Username)]. AccountReference: $($outputContext.AccountReference | ConvertTo-Json -Depth 10)."
+                    IsError = $false
+                })
+        }
+        else {
+            Write-Warning "DryRun: Would delete account [$($account.Username)]. AccountReference: $($actionContext.References.Account | ConvertTo-Json -Depth 10)."
+        }
+        break
+    }
+    catch {
+        $ex = $PSItem
+        $errorMessage = Get-ErrorMessage -ErrorObject $ex
+
+        Write-Verbose "Error at Line [$($ex.InvocationInfo.ScriptLineNumber)]: $($ex.InvocationInfo.Line). Error: $($errorMessage.VerboseErrorMessage)"
+        Write-Verbose "URI: $($splatWebRequest.Uri)"
+        Write-Verbose "Body: $($body)"
+
+        $outputContext.AuditLogs.Add([PSCustomObject]@{
+                # Action  = "" # Optional
+                Message = "Error deleting account [$($account.Username)]. AccountReference: $($actionContext.References.Account | ConvertTo-Json -Depth 10). Error Message: $($errorMessage.AuditErrorMessage)"
+                IsError = $true
             })
+
+        # Throw terminal error
+        throw
+    }
+
+}
+catch {
+    $ex = $PSItem
+    Write-Warning "Terminal error occurred. Error Message: $($ex.Exception.Message)"
+}
+finally {
+    # Check if auditLogs contains errors, if no errors are found, set success to true
+    if (-NOT($outputContext.AuditLogs.IsError -contains $true)) {
+        $outputContext.Success = $true
     }
 }
-
-# Send results
-$result = [PSCustomObject]@{
-    Success    = $success
-    Account    = $account
-    Auditlogs  = $auditLogs
-
-    # Optionally return data for use in other systems
-    ExportData = [PSCustomObject]@{
-        id       = $aRef.id
-        username = $aRef.username
-    }
-} 
-Write-Output $result | ConvertTo-Json -Depth 10
