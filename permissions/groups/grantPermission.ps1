@@ -43,10 +43,10 @@ function Resolve-ZenyaError {
                         $errorDetailConverted = $errorObjectDetail | ConvertFrom-Json -ErrorAction Stop
                         if ($null -ne $errorDetailConverted) {
                             if ($null -ne $errorDetailConverted.Error.Message) {
-                                $httpErrorObj.FriendlyMessage = $errorMessage + $errorDetailConverted.Error.Message
+                                $httpErrorObj.FriendlyMessage = $errorDetailConverted.Error.Message
                             }
                             if ($null -ne $errorDetailConverted.title) {
-                                $httpErrorObj.FriendlyMessage = $errorMessage + $errorDetailConverted.title
+                                $httpErrorObj.FriendlyMessage = $errorDetailConverted.title
                             }
                         }
                     }
@@ -62,12 +62,24 @@ function Resolve-ZenyaError {
                     $httpErrorObj.FriendlyMessage = $httpErrorObj.FriendlyMessage + " (" + $errorObjectConverted.status + ")"
                 }
             }
+            elseif ($null -ne $errorObjectConverted.title) {
+                $httpErrorObj.FriendlyMessage = $errorObjectConverted.title
+                if ($null -ne $errorObjectConverted.errors) {
+                    $httpErrorObj.FriendlyMessage = "$($httpErrorObj.FriendlyMessage) $($errorObjectConverted.errors | ConvertTo-Json -Compress)"
+                }
+                if ($null -ne $errorObjectConverted.status) {
+                    $httpErrorObj.FriendlyMessage = $httpErrorObj.FriendlyMessage + " (" + $errorObjectConverted.status + ")"
+                }
+            }
+            elseif ($null -ne $errorObjectConverted.message) {
+                $httpErrorObj.FriendlyMessage = $errorObjectConverted.message
+            }
             else {
-                $httpErrorObj.FriendlyMessage = $ErrorObject
+                $httpErrorObj.FriendlyMessage = "$($httpErrorObj.ErrorDetails)"
             }
         }
         catch {
-            $httpErrorObj.FriendlyMessage = $ErrorObject
+            $httpErrorObj.FriendlyMessage = "$($httpErrorObj.ErrorDetails)"
         }
         Write-Output $httpErrorObj
     }
@@ -207,11 +219,11 @@ catch {
     if ($($ex.Exception.GetType().FullName -eq 'Microsoft.PowerShell.Commands.HttpResponseException') -or
         $($ex.Exception.GetType().FullName -eq 'System.Net.WebException')) {
         $errorObj = Resolve-ZenyaError -ErrorObject $ex
-        $auditLogMessage = "Could not grant Generic-Scim permission. Error: $($errorObj.FriendlyMessage)"
+        $auditLogMessage = "Could not grant Zenya permission. Error: $($errorObj.FriendlyMessage)"
         Write-Warning "Error at Line '$($errorObj.ScriptLineNumber)': $($errorObj.Line). Error: $($errorObj.ErrorDetails)"
     }
     else {
-        $auditLogMessage = "Could not grant Generic-Scim permission. Error: $($_.Exception.Message)"
+        $auditLogMessage = "Could not grant Zenya permission. Error: $($_.Exception.Message)"
         Write-Warning "Error at Line '$($ex.InvocationInfo.ScriptLineNumber)': $($ex.InvocationInfo.Line). Error: $($ex.Exception.Message)"
     }
     $outputContext.AuditLogs.Add([PSCustomObject]@{

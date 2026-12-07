@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com), and this project adheres to [Semantic Versioning](https://semver.org).
 
+## [3.2.5] 2026-11-18
+### Fixed
+- Replaced the leftover `Generic-Scim` name with `Zenya` in the audit log messages of the grant, revoke and membership import scripts.
+- Improved `Resolve-ZenyaError`: error responses with a `title` but without a `detail` (such as REST API problem details) now result in a readable audit log message with the status code, instead of the raw JSON response.
+- Improved `Resolve-ZenyaError`: validation errors (`errors`) in error responses with a `title` are now added to the audit log message, so it shows which field failed.
+- Improved `Resolve-ZenyaError`: error responses with only a `message` now show that message, and other error responses are shown as plain text instead of the raw error object.
+- Removed the undefined `$errorMessage` prefix from the `Resolve-ZenyaError` messages, which could add unrelated text from the calling script.
+
 ## [3.2.4] 2026-09-02
 ### Fixed
 - Restored `Id` as the group permission identifier in the membership import, allowing imported memberships to correlate with permissions identified by `Identification.Id`.
